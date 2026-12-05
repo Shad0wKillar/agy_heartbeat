@@ -1,0 +1,16 @@
+# Local environment & runtime overrides (never commit personal paths or secrets)
+.env
+*.env
+!.env.example
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Logs, lockfiles, and editor/OS artifacts
+*.log
+.lock
+.DS_Store
+*.swp
+*~
