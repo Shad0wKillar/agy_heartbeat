@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Provision isolated-HOME Antigravity CLI heartbeat accounts."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shlex
+import shutil
+import sys
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+TEMPLATES_DIR = SCRIPT_DIR / "templates"
+DEFAULT_ENV_FILE = SCRIPT_DIR / ".env"
+
+NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,110}$")
+RESERVED_NAMES = {"agy-heartbeat", "templates", ".env"}
+
+DEFAULTS = {
+    "HEARTBEATS_BASE_DIR": str(Path.home() / "heartbeats"),
+    "AGY_BIN": str(Path.home() / ".local/bin/agy"),
+    "NOROSHI_BIN": str(Path.home() / "noroshi/.venv/bin/noroshi"),
+    "NOROSHI_DB": "",
+    "NOROSHI_MAIL_ENV": str(Path.home() / ".config/noroshi/mail.env"),
+    "NOROSHI_STALE_AFTER": "21600",
+    "AGY_GEMINI_MODEL": "gemini-4-hydrogen-low",
+    "AGY_GEMINI_EFFORT": "low",
+    "AGY_CLAUDE_MODEL": "claude-sonnet-5-5-low",
+    "AGY_CLAUDE_EFFORT": "low",
+    "AGY_PROMPT": "hi",
+    "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+}
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        elif " #" in val:
+            val = val.split(" #", 1)[0].rstrip()
+        values[key] = val
+    return values
+
+
+def expand_path(raw: str) -> str:
+    if not raw:
+        return ""
+    return str(Path(os.path.expandvars(raw)).expanduser())
+
+
+def load_config(env_path: Path) -> dict[str, str]:
+    if not env_path.is_file():
+        raise SystemExit(
+            f"error: .env file not found at {env_path}\n"
+            f"Create it from {SCRIPT_DIR / '.env.example'} or pass --env PATH."
+        )
+    cfg = dict(DEFAULTS)
+    cfg.update(parse_env_file(env_path))
+    for key in ("HEARTBEATS_BASE_DIR", "AGY_BIN", "NOROSHI_BIN", "NOROSHI_DB", "NOROSHI_MAIL_ENV"):
+        cfg[key] = expand_path(cfg.get(key, ""))
+    return cfg
+
+
+def validate_name(name: str) -> str:
+    if name in RESERVED_NAMES or not NAME_RE.fullmatch(name):
+        raise SystemExit(
+            f"error: invalid heartbeat folder name {name!r}. "
+            "Use 1-111 letters, digits, dots, underscores, or hyphens (starting with a letter or digit)."
+        )
+    return name
+
+
+def write_account_env(path: Path, cfg: dict[str, str], agy_home: str) -> None:
+    existing = parse_env_file(path)
+    merged = {
+        "AGY_HOME": existing.get("AGY_HOME") or agy_home,
+        "AGY_BIN": existing.get("AGY_BIN") or cfg["AGY_BIN"],
+        "AGY_CLI_DISABLE_AUTO_UPDATE": existing.get("AGY_CLI_DISABLE_AUTO_UPDATE")
+        or cfg["AGY_CLI_DISABLE_AUTO_UPDATE"],
+        "AGY_GEMINI_MODEL": existing.get("AGY_GEMINI_MODEL") or cfg["AGY_GEMINI_MODEL"],
+        "AGY_GEMINI_EFFORT": existing.get("AGY_GEMINI_EFFORT") or cfg["AGY_GEMINI_EFFORT"],
+        "AGY_CLAUDE_MODEL": existing.get("AGY_CLAUDE_MODEL") or cfg["AGY_CLAUDE_MODEL"],
+        "AGY_CLAUDE_EFFORT": existing.get("AGY_CLAUDE_EFFORT") or cfg["AGY_CLAUDE_EFFORT"],
+        "AGY_PROMPT": existing.get("AGY_PROMPT") or cfg["AGY_PROMPT"],
+    }
+    lines = ["# Antigravity heartbeat profile configuration (managed by agy-heartbeat)"]
+    for k, v in merged.items():
+        lines.append(f"{k}={shlex.quote(v)}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(path, 0o600)
+
+
+def install_templates(account_dir: Path) -> None:
+    ping_src = TEMPLATES_DIR / "ping.sh"
+    reset_src = TEMPLATES_DIR / "reset.py"
+    if not ping_src.is_file() or not reset_src.is_file():
+        raise SystemExit(f"error: templates missing under {TEMPLATES_DIR}")
+    ping_dst = account_dir / "ping.sh"
+    reset_dst = account_dir / "reset.py"
+    shutil.copyfile(ping_src, ping_dst)
+    shutil.copyfile(reset_src, reset_dst)
+    os.chmod(ping_dst, 0o700)
+    os.chmod(reset_dst, 0o600)
+
+
+def cmd_add(cfg: dict[str, str], args: argparse.Namespace) -> int:
+    name = validate_name(args.name)
+    base = Path(cfg["HEARTBEATS_BASE_DIR"])
+    os.umask(0o077)
+    base.mkdir(parents=True, exist_ok=True)
+    account_dir = base / name
+    account_dir.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(account_dir, 0o700)
+    agy_home = expand_path(args.agy_home) if args.agy_home else str(account_dir / "home")
+    Path(agy_home).mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_account_env(account_dir / "account.env", cfg, agy_home)
+    install_templates(account_dir)
+    print(f"Scaffolded Antigravity heartbeat: {account_dir} (AGY_HOME={agy_home})")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="agy-heartbeat")
+    p.add_argument("--env", default=os.environ.get("AGY_HEARTBEAT_ENV", str(DEFAULT_ENV_FILE)))
+    sub = p.add_subparsers(dest="command", required=True)
+    p_add = sub.add_parser("add", help="Scaffold an Antigravity heartbeat account")
+    p_add.add_argument("name")
+    p_add.add_argument("--agy-home")
+    args = p.parse_args(argv)
+    cfg = load_config(Path(args.env).expanduser())
+    return cmd_add(cfg, args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
