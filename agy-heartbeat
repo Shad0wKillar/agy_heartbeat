@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -85,6 +86,34 @@ def validate_name(name: str) -> str:
     return name
 
 
+def agy_env(agy_home: str, disable_auto_update: str = "true") -> dict[str, str]:
+    env = os.environ.copy()
+    env["HOME"] = agy_home
+    env["DBUS_SESSION_BUS_ADDRESS"] = ""
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = disable_auto_update
+    return env
+
+
+def check_agy_login(agy_bin: str, agy_home: str, disable_auto_update: str = "true") -> tuple[bool, str]:
+    proc = subprocess.run(
+        [agy_bin, "login", "--status"],
+        capture_output=True,
+        text=True,
+        env=agy_env(agy_home, disable_auto_update),
+        timeout=30,
+    )
+    msg = (proc.stdout or proc.stderr or "").strip()
+    return proc.returncode == 0, msg
+
+
+def run_agy_login(agy_bin: str, agy_home: str, disable_auto_update: str = "true") -> int:
+    proc = subprocess.run(
+        [agy_bin, "login", "--no-browser"],
+        env=agy_env(agy_home, disable_auto_update),
+    )
+    return proc.returncode
+
+
 def write_account_env(path: Path, cfg: dict[str, str], agy_home: str) -> None:
     existing = parse_env_file(path)
     merged = {
@@ -128,9 +157,25 @@ def cmd_add(cfg: dict[str, str], args: argparse.Namespace) -> int:
     os.chmod(account_dir, 0o700)
     agy_home = expand_path(args.agy_home) if args.agy_home else str(account_dir / "home")
     Path(agy_home).mkdir(mode=0o700, parents=True, exist_ok=True)
+    agy_bin = cfg["AGY_BIN"]
+    if not Path(agy_bin).is_file():
+        raise SystemExit(f"error: AGY_BIN not found at {agy_bin}")
     write_account_env(account_dir / "account.env", cfg, agy_home)
     install_templates(account_dir)
-    print(f"Scaffolded Antigravity heartbeat: {account_dir} (AGY_HOME={agy_home})")
+    disable_update = parse_env_file(account_dir / "account.env").get(
+        "AGY_CLI_DISABLE_AUTO_UPDATE", cfg["AGY_CLI_DISABLE_AUTO_UPDATE"]
+    )
+    signed_in, status_msg = check_agy_login(agy_bin, agy_home, disable_update)
+    if signed_in and not args.relogin:
+        print(f"  [auth] {status_msg}")
+    else:
+        rc = run_agy_login(agy_bin, agy_home, disable_update)
+        if rc != 0:
+            return rc
+        signed_in, status_msg = check_agy_login(agy_bin, agy_home, disable_update)
+        if not signed_in:
+            raise SystemExit(f"error: auth verification failed ({status_msg})")
+        print(f"  [auth] verified: {status_msg}")
     return 0
 
 
@@ -140,6 +185,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="command", required=True)
     p_add = sub.add_parser("add", help="Scaffold an Antigravity heartbeat account")
     p_add.add_argument("name")
+    p_add.add_argument("--relogin", action="store_true")
     p_add.add_argument("--agy-home")
     args = p.parse_args(argv)
     cfg = load_config(Path(args.env).expanduser())
