@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Provision isolated-HOME Antigravity CLI heartbeat accounts."""
+"""Provision and manage isolated-HOME Antigravity CLI heartbeat accounts.
+
+Reads configuration from a .env file (default: <script_dir>/.env), creates the
+configured base folder and per-account subfolder + isolated HOME directory,
+runs interactive headless OAuth login (`agy login --no-browser`), configures
+cron, and attaches both Gemini and Claude 5h quota monitors to Noroshi.
+"""
 
 from __future__ import annotations
 
@@ -10,12 +16,15 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = SCRIPT_DIR / "templates"
 DEFAULT_ENV_FILE = SCRIPT_DIR / ".env"
 
+KNOWN_COMMANDS = {"add", "list", "status", "login", "ping", "exec", "remove"}
 NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,110}$")
 RESERVED_NAMES = {"agy-heartbeat", "templates", ".env"}
 
@@ -114,6 +123,145 @@ def run_agy_login(agy_bin: str, agy_home: str, disable_auto_update: str = "true"
     return proc.returncode
 
 
+def noroshi_cmd(cfg: dict[str, str], *args: str) -> list[str]:
+    cmd = [cfg["NOROSHI_BIN"]]
+    if cfg.get("NOROSHI_DB"):
+        cmd.extend(["--db", cfg["NOROSHI_DB"]])
+    cmd.extend(args)
+    return cmd
+
+
+def noroshi_list_map(cfg: dict[str, str]) -> dict[str, tuple[str, str, str]]:
+    """Return {job_name: (state, queued, detail)} from `noroshi list`."""
+    nbin = cfg.get("NOROSHI_BIN", "")
+    if not nbin or not Path(nbin).is_file():
+        return {}
+    proc = subprocess.run(noroshi_cmd(cfg, "list"), capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0:
+        return {}
+    result: dict[str, tuple[str, str, str]] = {}
+    for line in proc.stdout.splitlines()[1:]:
+        parts = line.split("\t")
+        if len(parts) >= 5:
+            result[parts[0]] = (parts[2], parts[3], parts[4])
+    return result
+
+
+def noroshi_attach_account(cfg: dict[str, str], name: str, log_path: Path) -> None:
+    nbin = cfg.get("NOROSHI_BIN", "")
+    if not nbin:
+        print("  [noroshi] skipped (NOROSHI_BIN is empty in .env)")
+        return
+    if not Path(nbin).is_file():
+        raise SystemExit(f"error: NOROSHI_BIN not found at {nbin}")
+
+    existing = noroshi_list_map(cfg)
+    stale = str(cfg.get("NOROSHI_STALE_AFTER", "21600")).strip()
+
+    for target in ("gemini", "claude"):
+        job_name = f"{name}_{target}"
+        if job_name in existing:
+            state, queued, _ = existing[job_name]
+            print(f"  [noroshi] already attached: {job_name} (state={state}, queued={queued})")
+            continue
+        cmd = noroshi_cmd(
+            cfg,
+            "attach-log",
+            job_name,
+            str(log_path),
+            "--failure",
+            rf"^\S+\s+(?:FAIL|ERROR)\b.*\[{target}\]",
+            "--success",
+            rf"^\S+\s+OK\b.*\[{target}\]",
+        )
+        if stale:
+            cmd.extend(["--stale-after", stale])
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0:
+            raise SystemExit(f"error: noroshi attach-log {job_name} failed: {(proc.stderr or proc.stdout).strip()}")
+        print(f"  [noroshi] attached {job_name} -> {log_path} (stale-after={stale}s)")
+
+
+def noroshi_detach_account(cfg: dict[str, str], name: str) -> None:
+    nbin = cfg.get("NOROSHI_BIN", "")
+    if not nbin or not Path(nbin).is_file():
+        return
+    existing = noroshi_list_map(cfg)
+    for target in ("gemini", "claude"):
+        job_name = f"{name}_{target}"
+        if job_name not in existing:
+            continue
+        proc = subprocess.run(noroshi_cmd(cfg, "detach", job_name), capture_output=True, text=True, timeout=30)
+        if proc.returncode == 0:
+            print(f"  [noroshi] detached {job_name}")
+        else:
+            print(f"  [noroshi] warn: detach {job_name} failed: {(proc.stderr or proc.stdout).strip()}")
+
+
+def noroshi_run_check(cfg: dict[str, str]) -> None:
+    nbin = cfg.get("NOROSHI_BIN", "")
+    if not nbin or not Path(nbin).is_file():
+        return
+    env = os.environ.copy()
+    mail_env = cfg.get("NOROSHI_MAIL_ENV", "")
+    if mail_env and Path(mail_env).is_file():
+        env.update(parse_env_file(Path(mail_env)))
+    proc = subprocess.run(noroshi_cmd(cfg, "check"), capture_output=True, text=True, env=env, timeout=30)
+    if proc.returncode != 0:
+        print(f"  [noroshi] warn: check exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()}")
+
+
+def read_crontab() -> list[str]:
+    proc = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+    if proc.returncode != 0:
+        if "no crontab for" in (proc.stderr or "").lower():
+            return []
+        raise SystemExit(f"error: failed to read crontab: {proc.stderr.strip()}")
+    return proc.stdout.splitlines()
+
+
+def write_crontab(lines: list[str]) -> None:
+    payload = "\n".join(lines).rstrip("\n") + "\n" if lines else ""
+    proc = subprocess.run(["crontab", "-"], input=payload, text=True, capture_output=True)
+    if proc.returncode != 0:
+        raise SystemExit(f"error: failed to update crontab: {proc.stderr.strip()}")
+
+
+def cron_tag(name: str) -> str:
+    return f"# heartbeats:{name}"
+
+
+def ensure_cron_entry(name: str, ping_path: Path) -> None:
+    lines = read_crontab()
+    tag = cron_tag(name)
+    desired = f"* * * * * {ping_path} >/dev/null 2>&1  {tag}"
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        if tag in line or str(ping_path) in line:
+            print(f"  [cron] already installed: {line}")
+            return
+    lines.append(desired)
+    write_crontab(lines)
+    print(f"  [cron] installed: {desired}")
+
+
+def remove_cron_entry(name: str, ping_path: Path) -> bool:
+    lines = read_crontab()
+    tag = cron_tag(name)
+    kept = []
+    removed = False
+    for line in lines:
+        if not line.strip().startswith("#") and (tag in line or str(ping_path) in line):
+            removed = True
+            continue
+        kept.append(line)
+    if removed:
+        write_crontab(kept)
+    return removed
+
+
 def write_account_env(path: Path, cfg: dict[str, str], agy_home: str) -> None:
     existing = parse_env_file(path)
     merged = {
@@ -147,21 +295,69 @@ def install_templates(account_dir: Path) -> None:
     os.chmod(reset_dst, 0o600)
 
 
+def load_account_profile(cfg: dict[str, str], name: str) -> tuple[Path, dict[str, str]]:
+    validate_name(name)
+    base = Path(cfg["HEARTBEATS_BASE_DIR"])
+    account_dir = base / name
+    if not account_dir.is_dir():
+        raise SystemExit(f"error: heartbeat folder not found: {account_dir}")
+    acc_env = parse_env_file(account_dir / "account.env")
+    agy_home = expand_path(acc_env.get("AGY_HOME", "")) or str(account_dir / "home")
+    acc_env["AGY_HOME"] = agy_home
+    acc_env["AGY_BIN"] = expand_path(acc_env.get("AGY_BIN", "")) or cfg["AGY_BIN"]
+    acc_env["AGY_CLI_DISABLE_AUTO_UPDATE"] = acc_env.get("AGY_CLI_DISABLE_AUTO_UPDATE") or cfg["AGY_CLI_DISABLE_AUTO_UPDATE"]
+    return account_dir, acc_env
+
+
+def format_epoch(raw: str) -> str:
+    raw = raw.strip()
+    if not raw.isdigit():
+        return "none"
+    ts = int(raw)
+    if ts <= 0:
+        return "none"
+    dt = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    delta = ts - int(time.time())
+    if delta <= 0:
+        return f"{dt} (due now)"
+    mins, secs = divmod(delta, 60)
+    hrs, mins = divmod(mins, 60)
+    return f"{dt} (in {hrs}h{mins:02d}m)"
+
+
 def cmd_add(cfg: dict[str, str], args: argparse.Namespace) -> int:
     name = validate_name(args.name)
     base = Path(cfg["HEARTBEATS_BASE_DIR"])
+    agy_bin = cfg["AGY_BIN"]
+    if not Path(agy_bin).is_file():
+        raise SystemExit(f"error: AGY_BIN not found at {agy_bin}")
+
     os.umask(0o077)
     base.mkdir(parents=True, exist_ok=True)
     account_dir = base / name
     account_dir.mkdir(mode=0o700, exist_ok=True)
     os.chmod(account_dir, 0o700)
-    agy_home = expand_path(args.agy_home) if args.agy_home else str(account_dir / "home")
+
+    existing_env = parse_env_file(account_dir / "account.env")
+    if args.agy_home:
+        agy_home = expand_path(args.agy_home)
+    elif existing_env.get("AGY_HOME"):
+        agy_home = expand_path(existing_env["AGY_HOME"])
+    else:
+        agy_home = str(account_dir / "home")
+
     Path(agy_home).mkdir(mode=0o700, parents=True, exist_ok=True)
-    agy_bin = cfg["AGY_BIN"]
-    if not Path(agy_bin).is_file():
-        raise SystemExit(f"error: AGY_BIN not found at {agy_bin}")
+    if Path(agy_home) == account_dir / "home":
+        os.chmod(agy_home, 0o700)
+
+    print(f"Setting up Antigravity heartbeat: {name}")
+    print(f"  folder   : {account_dir}")
+    print(f"  agy home : {agy_home}")
+    print(f"  agy bin  : {agy_bin}")
+
     write_account_env(account_dir / "account.env", cfg, agy_home)
     install_templates(account_dir)
+
     disable_update = parse_env_file(account_dir / "account.env").get(
         "AGY_CLI_DISABLE_AUTO_UPDATE", cfg["AGY_CLI_DISABLE_AUTO_UPDATE"]
     )
@@ -169,25 +365,94 @@ def cmd_add(cfg: dict[str, str], args: argparse.Namespace) -> int:
     if signed_in and not args.relogin:
         print(f"  [auth] {status_msg}")
     else:
+        print("\nStarting Antigravity OAuth sign-in for isolated profile...")
+        print("Open the URL below in your browser, sign in with the target Google account,")
+        print("and paste the authorization code (or callback URL) back here.\n")
         rc = run_agy_login(agy_bin, agy_home, disable_update)
         if rc != 0:
+            print(
+                "\nSign-in did not complete. Cron and Noroshi were NOT modified.\n"
+                f"Re-run `agy-heartbeat {name}` whenever you are ready to finish setup.",
+                file=sys.stderr,
+            )
             return rc
         signed_in, status_msg = check_agy_login(agy_bin, agy_home, disable_update)
         if not signed_in:
-            raise SystemExit(f"error: auth verification failed ({status_msg})")
-        print(f"  [auth] verified: {status_msg}")
+            print(
+                f"\nerror: login finished but auth verification failed ({status_msg}).\n"
+                "Cron and Noroshi were NOT modified.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"\n  [auth] verified: {status_msg}")
+
+    # Create keepalive.log BEFORE attaching Noroshi so initial ping lines are observed.
+    log_path = account_dir / "keepalive.log"
+    if not log_path.exists():
+        log_path.touch(mode=0o600)
+        os.chmod(log_path, 0o600)
+
+    if not args.skip_noroshi:
+        noroshi_attach_account(cfg, name, log_path)
+    else:
+        print("  [noroshi] skipped (--skip-noroshi)")
+
+    if not args.skip_cron:
+        ensure_cron_entry(name, account_dir / "ping.sh")
+    else:
+        print("  [cron] skipped (--skip-cron)")
+
+    if not args.no_initial_ping:
+        print("  [ping] running initial heartbeat check...")
+        proc = subprocess.run([str(account_dir / "ping.sh")], capture_output=True, text=True, timeout=300)
+        if proc.returncode != 0:
+            print(f"  [ping] warn: initial ping exited {proc.returncode}")
+            if proc.stderr.strip():
+                print(proc.stderr.strip())
+        if not args.skip_noroshi:
+            noroshi_run_check(cfg)
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if lines:
+            print("  [log] latest entries:")
+            for line in lines[-4:]:
+                print(f"    {line}")
+
+    if not args.skip_noroshi:
+        nmap = noroshi_list_map(cfg)
+        for target in ("gemini", "claude"):
+            j = f"{name}_{target}"
+            if j in nmap:
+                st, q, det = nmap[j]
+                print(f"  [noroshi] {j}: state={st} queued={q} ({det})")
+
+    print(f"\nDone! {name} is active.")
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="agy-heartbeat")
-    p.add_argument("--env", default=os.environ.get("AGY_HEARTBEAT_ENV", str(DEFAULT_ENV_FILE)))
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="agy-heartbeat",
+        description="Create isolated-HOME Antigravity heartbeat accounts with cron + Noroshi.",
+    )
+    p.add_argument(
+        "--env",
+        default=os.environ.get("AGY_HEARTBEAT_ENV", str(DEFAULT_ENV_FILE)),
+        help=f"Path to .env config file (default: {DEFAULT_ENV_FILE})",
+    )
     sub = p.add_subparsers(dest="command", required=True)
-    p_add = sub.add_parser("add", help="Scaffold an Antigravity heartbeat account")
-    p_add.add_argument("name")
+    p_add = sub.add_parser("add", help="Create/configure an Antigravity heartbeat account")
+    p_add.add_argument("name", help="Subfolder name under HEARTBEATS_BASE_DIR (e.g. agy_work)")
     p_add.add_argument("--relogin", action="store_true")
+    p_add.add_argument("--no-initial-ping", action="store_true")
+    p_add.add_argument("--skip-noroshi", action="store_true")
+    p_add.add_argument("--skip-cron", action="store_true")
     p_add.add_argument("--agy-home")
-    args = p.parse_args(argv)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
     cfg = load_config(Path(args.env).expanduser())
     return cmd_add(cfg, args)
 
