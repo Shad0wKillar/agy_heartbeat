@@ -429,10 +429,152 @@ def cmd_add(cfg: dict[str, str], args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_list(cfg: dict[str, str], _args: argparse.Namespace) -> int:
+    base = Path(cfg["HEARTBEATS_BASE_DIR"])
+    if not base.is_dir():
+        print(f"Base directory does not exist yet: {base}")
+        return 0
+    cron_lines = [l for l in read_crontab() if not l.strip().startswith("#")]
+    nmap = noroshi_list_map(cfg)
+
+    found = []
+    for entry in sorted(base.iterdir()):
+        if not entry.is_dir() or entry.name in RESERVED_NAMES:
+            continue
+        if (entry / "account.env").is_file():
+            found.append(entry)
+
+    if not found:
+        print(f"No Antigravity heartbeats found under {base}")
+        return 0
+
+    print("NAME\tCRON\tNOROSHI(gemini/claude)\tAUTH")
+    for entry in found:
+        name = entry.name
+        acc_env = parse_env_file(entry / "account.env")
+        agy_home = expand_path(acc_env.get("AGY_HOME", "")) or str(entry / "home")
+        agy_bin = expand_path(acc_env.get("AGY_BIN", "")) or cfg["AGY_BIN"]
+        disable_upd = acc_env.get("AGY_CLI_DISABLE_AUTO_UPDATE") or cfg["AGY_CLI_DISABLE_AUTO_UPDATE"]
+        ok, msg = check_agy_login(agy_bin, agy_home, disable_upd)
+        auth_str = msg if ok else "NOT SIGNED IN"
+        has_cron = any(cron_tag(name) in l or str(entry / "ping.sh") in l for l in cron_lines)
+        g_state = nmap.get(f"{name}_gemini", ("-", "", ""))[0]
+        c_state = nmap.get(f"{name}_claude", ("-", "", ""))[0]
+        print(f"{name}\t{'on' if has_cron else 'off'}\t{g_state}/{c_state}\t{auth_str}")
+    return 0
+
+
+def cmd_status(cfg: dict[str, str], args: argparse.Namespace) -> int:
+    account_dir, acc_env = load_account_profile(cfg, args.name)
+    name = args.name
+    ok, msg = check_agy_login(acc_env["AGY_BIN"], acc_env["AGY_HOME"], acc_env["AGY_CLI_DISABLE_AUTO_UPDATE"])
+    print(f"Heartbeat : {name}")
+    print(f"Folder    : {account_dir}")
+    print(f"AGY_HOME  : {acc_env['AGY_HOME']}")
+    print(f"Auth      : {msg if ok else 'NOT SIGNED IN (' + msg + ')'}")
+
+    for target in ("gemini", "claude"):
+        nf = account_dir / f"next-run.{target}"
+        raw = nf.read_text(encoding="utf-8").strip() if nf.is_file() else ""
+        print(f"Next {target:6s}: {format_epoch(raw)}")
+
+    cron_matches = [
+        l for l in read_crontab()
+        if not l.strip().startswith("#") and (cron_tag(name) in l or str(account_dir / "ping.sh") in l)
+    ]
+    print(f"Cron      : {cron_matches[0] if cron_matches else 'NOT INSTALLED'}")
+
+    nmap = noroshi_list_map(cfg)
+    for target in ("gemini", "claude"):
+        j = f"{name}_{target}"
+        if j in nmap:
+            st, q, det = nmap[j]
+            print(f"Noroshi   : {j} -> state={st}, queued={q}, detail={det}")
+        else:
+            print(f"Noroshi   : {j} -> NOT ATTACHED")
+
+    log_path = account_dir / "keepalive.log"
+    if log_path.is_file():
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if lines:
+            print("\nRecent keepalive.log:")
+            for line in lines[-8:]:
+                print(f"  {line}")
+    return 0
+
+
+def cmd_login(cfg: dict[str, str], args: argparse.Namespace) -> int:
+    _account_dir, acc_env = load_account_profile(cfg, args.name)
+    rc = run_agy_login(acc_env["AGY_BIN"], acc_env["AGY_HOME"], acc_env["AGY_CLI_DISABLE_AUTO_UPDATE"])
+    if rc == 0:
+        ok, msg = check_agy_login(acc_env["AGY_BIN"], acc_env["AGY_HOME"], acc_env["AGY_CLI_DISABLE_AUTO_UPDATE"])
+        print(msg if ok else f"warning: {msg}")
+    return rc
+
+
+def cmd_ping(cfg: dict[str, str], args: argparse.Namespace) -> int:
+    account_dir, _acc_env = load_account_profile(cfg, args.name)
+    ping_path = account_dir / "ping.sh"
+    log_path = account_dir / "keepalive.log"
+    before = len(log_path.read_text(encoding="utf-8", errors="replace").splitlines()) if log_path.is_file() else 0
+    cmd = [str(ping_path)] + (["--now"] if args.now else [])
+    proc = subprocess.run(cmd)
+    if log_path.is_file():
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        new_lines = lines[before:]
+        if new_lines:
+            for line in new_lines:
+                print(line)
+        else:
+            print("(no new log lines; targets may not be due yet — pass --now to force)")
+    return proc.returncode
+
+
+def cmd_exec(cfg: dict[str, str], args: argparse.Namespace) -> int:
+    _account_dir, acc_env = load_account_profile(cfg, args.name)
+    extra = list(args.agy_args)
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+    proc = subprocess.run(
+        [acc_env["AGY_BIN"], *extra],
+        env=agy_env(acc_env["AGY_HOME"], acc_env["AGY_CLI_DISABLE_AUTO_UPDATE"]),
+    )
+    return proc.returncode
+
+
+def cmd_remove(cfg: dict[str, str], args: argparse.Namespace) -> int:
+    name = validate_name(args.name)
+    base = Path(cfg["HEARTBEATS_BASE_DIR"])
+    account_dir = base / name
+    ping_path = account_dir / "ping.sh"
+
+    if remove_cron_entry(name, ping_path):
+        print(f"  [cron] removed entry for {name}")
+    else:
+        print(f"  [cron] no active entry found for {name}")
+
+    noroshi_detach_account(cfg, name)
+
+    if args.delete_files:
+        if account_dir.is_dir():
+            shutil.rmtree(account_dir)
+            print(f"  [files] deleted {account_dir}")
+    else:
+        print(f"  [files] kept {account_dir} (pass --delete-files to remove)")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agy-heartbeat",
-        description="Create isolated-HOME Antigravity heartbeat accounts with cron + Noroshi.",
+        description="Create and manage isolated-HOME Antigravity heartbeat accounts with cron + Noroshi.",
+        epilog=(
+            "Shorthand:\n"
+            "  agy-heartbeat <folder_name>   is equivalent to: agy-heartbeat add <folder_name>\n\n"
+            "Example:\n"
+            "  agy-heartbeat agy_work"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument(
         "--env",
@@ -440,21 +582,73 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Path to .env config file (default: {DEFAULT_ENV_FILE})",
     )
     sub = p.add_subparsers(dest="command", required=True)
-    p_add = sub.add_parser("add", help="Create/configure an Antigravity heartbeat account")
+
+    p_add = sub.add_parser("add", help="Create/configure an Antigravity heartbeat account (default action)")
     p_add.add_argument("name", help="Subfolder name under HEARTBEATS_BASE_DIR (e.g. agy_work)")
-    p_add.add_argument("--relogin", action="store_true")
-    p_add.add_argument("--no-initial-ping", action="store_true")
-    p_add.add_argument("--skip-noroshi", action="store_true")
-    p_add.add_argument("--skip-cron", action="store_true")
-    p_add.add_argument("--agy-home")
+    p_add.add_argument("--relogin", action="store_true", help="Force re-authentication even if already signed in")
+    p_add.add_argument("--no-initial-ping", action="store_true", help="Skip running ping.sh immediately after setup")
+    p_add.add_argument("--skip-noroshi", action="store_true", help="Do not attach Noroshi log jobs")
+    p_add.add_argument("--skip-cron", action="store_true", help="Do not add a crontab entry")
+    p_add.add_argument("--agy-home", help="Override isolated AGY_HOME path (default: <base>/<name>/home)")
+
+    sub.add_parser("list", help="List configured Antigravity heartbeats, auth status, cron, and Noroshi state")
+
+    p_st = sub.add_parser("status", help="Show detailed status for one heartbeat account")
+    p_st.add_argument("name", help="Heartbeat folder name")
+
+    p_login = sub.add_parser("login", help="Run interactive `agy login --no-browser` for an existing account")
+    p_login.add_argument("name", help="Heartbeat folder name")
+
+    p_ping = sub.add_parser("ping", help="Run ping.sh manually for an account")
+    p_ping.add_argument("name", help="Heartbeat folder name")
+    p_ping.add_argument("--now", action="store_true", help="Force ping even if next-run is in the future")
+
+    p_exec = sub.add_parser("exec", help="Run any `agy` command using an account's isolated HOME")
+    p_exec.add_argument("name", help="Heartbeat folder name")
+    p_exec.add_argument("agy_args", nargs=argparse.REMAINDER, help="Arguments passed to agy (use `--` before flags)")
+
+    p_rm = sub.add_parser("remove", help="Remove cron + Noroshi jobs for an account (keeps files by default)")
+    p_rm.add_argument("name", help="Heartbeat folder name")
+    p_rm.add_argument("--delete-files", action="store_true", help="Also delete the account subfolder and profile")
+
     return p
 
 
+def normalize_argv(argv: list[str]) -> list[str]:
+    """Allow `agy-heartbeat agy_work` as shorthand for `agy-heartbeat add agy_work`."""
+    idx = 0
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok == "--env":
+            idx += 2
+            continue
+        if tok.startswith("--env="):
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            return argv
+        if tok not in KNOWN_COMMANDS:
+            return argv[:idx] + ["add"] + argv[idx:]
+        return argv
+    return argv
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(normalize_argv(raw))
     cfg = load_config(Path(args.env).expanduser())
-    return cmd_add(cfg, args)
+
+    handlers = {
+        "add": cmd_add,
+        "list": cmd_list,
+        "status": cmd_status,
+        "login": cmd_login,
+        "ping": cmd_ping,
+        "exec": cmd_exec,
+        "remove": cmd_remove,
+    }
+    return handlers[args.command](cfg, args)
 
 
 if __name__ == "__main__":
