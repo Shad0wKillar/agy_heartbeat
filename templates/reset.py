@@ -8,6 +8,7 @@ Only treat a 5-hour window as active when remaining_fraction < 1.0 and reset_tim
 from datetime import datetime, timezone
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -32,6 +33,18 @@ def resolve_agy_bin() -> Path:
     return Path.home() / ".local/bin/agy"
 
 
+def kill_proc_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
 def main() -> int:
     target = sys.argv[1] if len(sys.argv) > 1 else "gemini"
     if target not in TARGETS:
@@ -46,18 +59,36 @@ def main() -> int:
         env["HOME"] = agy_home
     env["DBUS_SESSION_BUS_ADDRESS"] = ""
 
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         [str(exe), "usage", "--json"],
-        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=30,
         env=env,
+        start_new_session=True,
     )
+
+    def _forward_term(_signum, _frame):
+        kill_proc_group(proc)
+        raise SystemExit(124)
+
+    signal.signal(signal.SIGTERM, _forward_term)
+    signal.signal(signal.SIGINT, _forward_term)
+
+    try:
+        stdout, stderr = proc.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        kill_proc_group(proc)
+        proc.communicate()
+        sys.stderr.write("agy usage timed out\n")
+        return 124
+
     if proc.returncode != 0:
-        sys.stderr.write(proc.stderr or proc.stdout)
+        sys.stderr.write(stderr or stdout)
         return 1
     try:
-        payload = json.loads(proc.stdout)
+        payload = json.loads(stdout)
     except json.JSONDecodeError as exc:
         sys.stderr.write(f"invalid JSON from agy usage: {exc}\n")
         return 1

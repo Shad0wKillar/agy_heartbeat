@@ -2,6 +2,14 @@
 set -euo pipefail
 umask 077
 
+# Detach from any controlling terminal so `timeout` + `agy` never trigger SIGTTIN/SIGTTOU
+# when ping.sh is invoked interactively (cron already has no controlling terminal).
+if [[ -z ${PING_DETACHED:-} ]] && command -v setsid >/dev/null 2>&1; then
+    if { : </dev/tty; } 2>/dev/null; then
+        exec env PING_DETACHED=1 setsid -w -- "$0" "$@" </dev/null
+    fi
+fi
+
 export PATH="$HOME/.local/bin:$HOME/bin:/usr/local/bin:/usr/bin:/bin"
 cd -- "$(dirname -- "$0")"
 
@@ -35,7 +43,7 @@ read_reset() {
     AGY_BIN="$AGY" \
     AGY_HOME="$AGY_HOME" \
     AGY_CLI_DISABLE_AUTO_UPDATE="$AGY_CLI_DISABLE_AUTO_UPDATE" \
-    timeout -k 3 35 python3 ./reset.py "$1"
+    timeout -k 3 35 python3 ./reset.py "$1" </dev/null
 }
 
 trim_log() {
@@ -82,7 +90,7 @@ except Exception:
             HOME="$AGY_HOME" \
             DBUS_SESSION_BUS_ADDRESS="" \
             AGY_CLI_DISABLE_AUTO_UPDATE="$AGY_CLI_DISABLE_AUTO_UPDATE" \
-            "$AGY" conversations clean --yes "$conv_id" >/dev/null 2>&1 || true
+            "$AGY" conversations clean --yes "$conv_id" </dev/null >/dev/null 2>&1 || true
     fi
 
     if [[ $status_val != SUCCESS ]]; then

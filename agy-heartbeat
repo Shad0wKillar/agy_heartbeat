@@ -404,7 +404,14 @@ def cmd_add(cfg: dict[str, str], args: argparse.Namespace) -> int:
 
     if not args.no_initial_ping:
         print("  [ping] running initial heartbeat check...")
-        proc = subprocess.run([str(account_dir / "ping.sh")], capture_output=True, text=True, timeout=300)
+        proc = subprocess.run(
+            [str(account_dir / "ping.sh")],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=300,
+            start_new_session=True,
+        )
         if proc.returncode != 0:
             print(f"  [ping] warn: initial ping exited {proc.returncode}")
             if proc.stderr.strip():
@@ -518,7 +525,7 @@ def cmd_ping(cfg: dict[str, str], args: argparse.Namespace) -> int:
     log_path = account_dir / "keepalive.log"
     before = len(log_path.read_text(encoding="utf-8", errors="replace").splitlines()) if log_path.is_file() else 0
     cmd = [str(ping_path)] + (["--now"] if args.now else [])
-    proc = subprocess.run(cmd)
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, start_new_session=True)
     if log_path.is_file():
         lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
         new_lines = lines[before:]
