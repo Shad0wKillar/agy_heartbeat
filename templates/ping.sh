@@ -26,7 +26,7 @@ flock -n 9 || exit 0
 AGY="${AGY_BIN:-$HOME/.local/bin/agy}"
 AGY_HOME="${AGY_HOME:-$HOME}"
 AGY_CLI_DISABLE_AUTO_UPDATE="${AGY_CLI_DISABLE_AUTO_UPDATE:-true}"
-GEMINI_MODEL="${AGY_GEMINI_MODEL:-gemini-4-hydrogen-low}"
+GEMINI_MODEL="${AGY_GEMINI_MODEL:-gemini-4-neon-low}"
 GEMINI_EFFORT="${AGY_GEMINI_EFFORT:-low}"
 CLAUDE_MODEL="${AGY_CLAUDE_MODEL:-claude-sonnet-5-5-low}"
 CLAUDE_EFFORT="${AGY_CLAUDE_EFFORT:-low}"

@@ -35,7 +35,7 @@ DEFAULTS = {
     "NOROSHI_DB": "",
     "NOROSHI_MAIL_ENV": str(Path.home() / ".config/noroshi/mail.env"),
     "NOROSHI_STALE_AFTER": "21600",
-    "AGY_GEMINI_MODEL": "gemini-4-hydrogen-low",
+    "AGY_GEMINI_MODEL": "gemini-4-neon-low",
     "AGY_GEMINI_EFFORT": "low",
     "AGY_CLAUDE_MODEL": "claude-sonnet-5-5-low",
     "AGY_CLAUDE_EFFORT": "low",
@@ -116,6 +116,7 @@ def check_agy_login(agy_bin: str, agy_home: str, disable_auto_update: str = "tru
 
 
 def run_agy_login(agy_bin: str, agy_home: str, disable_auto_update: str = "true") -> int:
+    sys.stdout.flush()
     proc = subprocess.run(
         [agy_bin, "login", "--no-browser"],
         env=agy_env(agy_home, disable_auto_update),
@@ -403,7 +404,7 @@ def cmd_add(cfg: dict[str, str], args: argparse.Namespace) -> int:
         print("  [cron] skipped (--skip-cron)")
 
     if not args.no_initial_ping:
-        print("  [ping] running initial heartbeat check...")
+        print("  [ping] running initial heartbeat check...", flush=True)
         proc = subprocess.run(
             [str(account_dir / "ping.sh")],
             stdin=subprocess.DEVNULL,
