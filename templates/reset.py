@@ -58,6 +58,7 @@ def main() -> int:
     if agy_home:
         env["HOME"] = agy_home
     env["DBUS_SESSION_BUS_ADDRESS"] = ""
+    env["SSH_CONNECTION"] = env.get("SSH_CONNECTION") or "1"
 
     proc = subprocess.Popen(
         [str(exe), "usage", "--json"],

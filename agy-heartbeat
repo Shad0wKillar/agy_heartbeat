@@ -99,6 +99,7 @@ def agy_env(agy_home: str, disable_auto_update: str = "true") -> dict[str, str]:
     env = os.environ.copy()
     env["HOME"] = agy_home
     env["DBUS_SESSION_BUS_ADDRESS"] = ""
+    env["SSH_CONNECTION"] = env.get("SSH_CONNECTION") or "1"
     env["AGY_CLI_DISABLE_AUTO_UPDATE"] = disable_auto_update
     return env
 

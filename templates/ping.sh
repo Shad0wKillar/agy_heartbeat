@@ -58,6 +58,7 @@ ping_once() {
     timeout -k 10s 120s env \
         HOME="$AGY_HOME" \
         DBUS_SESSION_BUS_ADDRESS="" \
+        SSH_CONNECTION="${SSH_CONNECTION:-1}" \
         AGY_CLI_DISABLE_AUTO_UPDATE="$AGY_CLI_DISABLE_AUTO_UPDATE" \
         "$AGY" \
         --model "$model" \
@@ -89,6 +90,7 @@ except Exception:
         timeout -k 3 15 env \
             HOME="$AGY_HOME" \
             DBUS_SESSION_BUS_ADDRESS="" \
+            SSH_CONNECTION="${SSH_CONNECTION:-1}" \
             AGY_CLI_DISABLE_AUTO_UPDATE="$AGY_CLI_DISABLE_AUTO_UPDATE" \
             "$AGY" conversations clean --yes "$conv_id" </dev/null >/dev/null 2>&1 || true
     fi
