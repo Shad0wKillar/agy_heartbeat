@@ -1,5 +1,12 @@
-"""Print the active 5-hour quota reset time for a target ('gemini' or 'claude')
-as '<epoch> <iso> <remaining>' via agy usage --json.
+"""Inspect the active 5-hour and weekly quota buckets for a target ('gemini' or 'claude')
+as '<state> <epoch> <iso> <remaining>' via agy usage --json.
+
+States:
+- active            : 5-hour window is active (remaining_fraction < 1.0 with reset_time)
+- ready             : 5-hour window is not active and weekly quota remains -> ping now
+- weekly_exhausted  : this group's weekly quota is exhausted (or 5h bucket is disabled);
+                      epoch/iso/remaining report the group's weekly reset so ping.sh can
+                      wait without failing or blocking the other model group.
 
 Note: agy usage --json can return a rolled-forward placeholder reset_time even when
 the 5-hour quota is at 100% (remaining_fraction >= 1.0) and no window is actually active.
@@ -14,8 +21,8 @@ import sys
 from pathlib import Path
 
 TARGETS = {
-    "gemini": ("gemini-5h", "Gemini Models"),
-    "claude": ("3p-5h", "Claude and GPT models"),
+    "gemini": ("gemini-5h", "gemini-weekly", "Gemini Models"),
+    "claude": ("3p-5h", "3p-weekly", "Claude and GPT models"),
 }
 
 
@@ -45,12 +52,65 @@ def kill_proc_group(proc: subprocess.Popen) -> None:
             pass
 
 
+def inspect_target(payload: dict, target: str) -> tuple[str, int, str, float]:
+    bucket_5h_id, bucket_weekly_id, group_name = TARGETS[target]
+    groups = ((payload.get("command") or {}).get("data") or {}).get("groups") or []
+
+    bucket_5h = None
+    bucket_weekly = None
+    for group in groups:
+        buckets = group.get("buckets") or []
+        g_name = group.get("name")
+        g_5h = None
+        g_weekly = None
+        for bucket in buckets:
+            bid = bucket.get("id")
+            win = bucket.get("window")
+            if bid == bucket_5h_id or (g_name == group_name and win == "5h"):
+                g_5h = bucket
+            elif bid == bucket_weekly_id or (g_name == group_name and win == "weekly"):
+                g_weekly = bucket
+        if g_5h is not None or g_weekly is not None:
+            bucket_5h = g_5h
+            bucket_weekly = g_weekly
+            break
+
+    weekly_remaining = None
+    weekly_reset_time = ""
+    if bucket_weekly is not None:
+        raw_wr = bucket_weekly.get("remaining_fraction")
+        if raw_wr is not None:
+            weekly_remaining = float(raw_wr)
+        weekly_reset_time = bucket_weekly.get("reset_time") or ""
+
+    is_5h_disabled = bool(bucket_5h and bucket_5h.get("disabled"))
+    is_weekly_exhausted = weekly_remaining is not None and weekly_remaining <= 0.0
+
+    if is_5h_disabled or is_weekly_exhausted:
+        weekly_epoch = parse_iso_epoch(weekly_reset_time) if weekly_reset_time else 0
+        iso = weekly_reset_time or "none"
+        rem = weekly_remaining if weekly_remaining is not None else 0.0
+        return ("weekly_exhausted", weekly_epoch, iso, rem)
+
+    if bucket_5h is None:
+        raise LookupError(f"{bucket_5h_id} bucket not found in agy usage output")
+
+    remaining = bucket_5h.get("remaining_fraction")
+    if remaining is None:
+        remaining = 1.0
+    remaining_f = float(remaining)
+    reset_time = bucket_5h.get("reset_time") or ""
+    if remaining_f >= 1.0 or not reset_time:
+        return ("ready", 0, "none", remaining_f)
+    epoch = parse_iso_epoch(reset_time)
+    return ("active", epoch, reset_time, remaining_f)
+
+
 def main() -> int:
     target = sys.argv[1] if len(sys.argv) > 1 else "gemini"
     if target not in TARGETS:
         sys.stderr.write(f"unknown target: {target}\n")
         return 2
-    bucket_id, group_name = TARGETS[target]
 
     exe = resolve_agy_bin()
     env = os.environ.copy()
@@ -97,25 +157,14 @@ def main() -> int:
         sys.stderr.write(f"agy usage status={payload.get('status')}\n")
         return 1
 
-    groups = ((payload.get("command") or {}).get("data") or {}).get("groups") or []
-    for group in groups:
-        for bucket in group.get("buckets") or []:
-            if bucket.get("id") == bucket_id or (
-                group.get("name") == group_name and bucket.get("window") == "5h"
-            ):
-                remaining = bucket.get("remaining_fraction")
-                if remaining is None:
-                    remaining = 1.0
-                reset_time = bucket.get("reset_time") or ""
-                if float(remaining) >= 1.0 or not reset_time:
-                    print(f"0 none {float(remaining):.6f}")
-                    return 0
-                epoch = parse_iso_epoch(reset_time)
-                print(f"{epoch} {reset_time} {float(remaining):.6f}")
-                return 0
+    try:
+        state, epoch, iso, remaining = inspect_target(payload, target)
+    except LookupError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
 
-    sys.stderr.write(f"{bucket_id} bucket not found in agy usage output\n")
-    return 1
+    print(f"{state} {epoch} {iso} {remaining:.6f}")
+    return 0
 
 
 if __name__ == "__main__":

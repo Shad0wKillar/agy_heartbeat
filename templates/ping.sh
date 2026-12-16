@@ -31,6 +31,8 @@ GEMINI_EFFORT="${AGY_GEMINI_EFFORT:-low}"
 CLAUDE_MODEL="${AGY_CLAUDE_MODEL:-claude-sonnet-5-5-low}"
 CLAUDE_EFFORT="${AGY_CLAUDE_EFFORT:-low}"
 PROMPT="${AGY_PROMPT:-hi}"
+WEEKLY_RECHECK_SECONDS="${AGY_WEEKLY_RECHECK_SECONDS:-14400}"
+[[ $WEEKLY_RECHECK_SECONDS =~ ^[0-9]+$ ]] && (( WEEKLY_RECHECK_SECONDS > 0 )) || WEEKLY_RECHECK_SECONDS=14400
 LOG_LINES=2000
 
 log() { printf '%s  %s\n' "$(date -u +%FT%TZ)" "$*" >>keepalive.log; }
@@ -44,6 +46,24 @@ read_reset() {
     AGY_HOME="$AGY_HOME" \
     AGY_CLI_DISABLE_AUTO_UPDATE="$AGY_CLI_DISABLE_AUTO_UPDATE" \
     timeout -k 3 35 python3 ./reset.py "$1" </dev/null
+}
+
+handle_weekly_exhausted() {
+    local target=$1 reset=$2 reset_iso=$3 remaining=$4
+    local now next_check
+    now=$(date +%s)
+    rm -f "refresh-since.${target}" "usage-retry.${target}" "ping-retry.${target}"
+    if [[ $reset =~ ^[0-9]+$ ]] && (( reset > now )); then
+        next_check=$((reset + 60))
+        if (( next_check > now + WEEKLY_RECHECK_SECONDS )); then
+            next_check=$((now + WEEKLY_RECHECK_SECONDS))
+        fi
+    else
+        next_check=$((now + 300))
+    fi
+    schedule "$target" "$next_check"
+    log "OK  [${target}] weekly limit exhausted; waiting for weekly reset=${reset_iso} (${reset}) remaining=${remaining}"
+    return 0
 }
 
 trim_log() {
@@ -112,6 +132,7 @@ run_target() {
     local ping_retry_file="ping-retry.${target}"
     local latest_file="latest.${target}.log"
     local now due=0
+    local reset_info="" state="" reset=0 reset_iso="none" remaining="1.000000"
 
     now=$(date +%s)
     if [[ -f $next_file ]]; then read -r due <"$next_file" || due=0; fi
@@ -122,7 +143,6 @@ run_target() {
     fi
 
     if (( ! force )); then
-        local reset_info="" reset reset_iso remaining
         local usage_ok=0
         if reset_info=$(read_reset "$target"); then
             usage_ok=1
@@ -145,10 +165,15 @@ run_target() {
             return 1
         fi
         rm -f "$usage_retry_file"
-        read -r reset reset_iso remaining <<<"$reset_info"
+        read -r state reset reset_iso remaining <<<"$reset_info"
+
+        if [[ $state == weekly_exhausted ]]; then
+            handle_weekly_exhausted "$target" "$reset" "$reset_iso" "$remaining"
+            return 0
+        fi
 
         now=$(date +%s)
-        if (( reset > now )); then
+        if [[ $state == active ]] && (( reset > now )); then
             schedule "$target" "$((reset + 60))"
             rm -f "$refresh_file" "$ping_retry_file"
             log "OK  [${target}] verified five-hour reset=${reset_iso} (${reset}) remaining=${remaining}"
@@ -168,6 +193,14 @@ run_target() {
             log "FAIL  [${target}] five-hour reset not populated after ping; retry in thirty minutes"
             return 1
         fi
+    else
+        if reset_info=$(read_reset "$target" 2>/dev/null); then
+            read -r state reset reset_iso remaining <<<"$reset_info"
+            if [[ $state == weekly_exhausted ]]; then
+                handle_weekly_exhausted "$target" "$reset" "$reset_iso" "$remaining"
+                return 0
+            fi
+        fi
     fi
 
     PING_FAIL_REASON=""
@@ -183,6 +216,13 @@ run_target() {
 
     now=$(date +%s)
     if (( ! ping_ok )); then
+        if reset_info=$(read_reset "$target" 2>/dev/null); then
+            read -r state reset reset_iso remaining <<<"$reset_info"
+            if [[ $state == weekly_exhausted ]]; then
+                handle_weekly_exhausted "$target" "$reset" "$reset_iso" "$remaining"
+                return 0
+            fi
+        fi
         if [[ -f $ping_retry_file ]]; then
             schedule "$target" "$((now + 600))"
             log "FAIL  [${target}] model=${model} ${PING_FAIL_REASON:-failed} after 5m retry; retry in ten minutes"
@@ -196,10 +236,13 @@ run_target() {
     rm -f "$usage_retry_file" "$ping_retry_file"
 
     sleep 2
-    local reset_info reset reset_iso remaining
     if reset_info=$(read_reset "$target" 2>/dev/null); then
-        read -r reset reset_iso remaining <<<"$reset_info"
-        if (( reset > now )); then
+        read -r state reset reset_iso remaining <<<"$reset_info"
+        if [[ $state == weekly_exhausted ]]; then
+            handle_weekly_exhausted "$target" "$reset" "$reset_iso" "$remaining"
+            return 0
+        fi
+        if [[ $state == active ]] && (( reset > now )); then
             rm -f "$refresh_file"
             schedule "$target" "$((reset + 60))"
             log "OK  [${target}] model=${model} effort=${effort} reset=${reset_iso} (${reset}) remaining=${remaining}"
